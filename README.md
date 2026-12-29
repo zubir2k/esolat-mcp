@@ -112,8 +112,20 @@ http://your-server-ip:8626/api/webhook/<MCP_WEBHOOK_TOKEN>
 > [!TIP]
 > **Prefer a simpler setup?**
 > If you want a no-server, no-Docker solution that runs on the edge, consider my **Cloudflare Worker edition** (free tier eligible). It automatically enforces HTTPS and avoids the self-hosting risks mentioned above.
-> 
+>
 > 👉 Head over to the repo: [zubir2k/esolat-cfworker](https://github.com/zubir2k/esolat-cfworker)
+
+## Agent Skill (`SKILL.md`)
+
+A companion open-standard [Agent Skill](skills/esolat/SKILL.md) is bundled in this repository so AI coding assistants (**Claude Code, Cursor, GitHub Copilot, Codex, Antigravity**, and 20+ other agents) know **when and how** to query prayer times, convert UTC to local timezones, avoid Hijri-date hallucinations, and format mosque navigation links.
+
+**Install with one command:**
+```bash
+npx skills add zubir2k/esolat-mcp
+```
+
+- **MCP-First:** Automatically uses the `esolat-mcp` tools when connected.
+- **Zero-Setup Fallback:** Includes a lightweight `uv run` CLI wrapper ([`skills/esolat/scripts/esolat_cli.py`](skills/esolat/scripts/esolat_cli.py)) backed by `python-esolat` and `python-jejakmasjid`, so it works out of the box even before configuring an MCP server.
 
 ## Usage Examples (Claude)
 ### Prayer Times
