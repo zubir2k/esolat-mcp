@@ -1,4 +1,5 @@
 import os
+import hmac
 import math
 import logging
 import datetime
@@ -29,7 +30,7 @@ logger = logging.getLogger("esolat-mcp")
 
 # ==================== CONFIGURATION ====================
 
-CURRENT_VERSION = "1.0.7"
+CURRENT_VERSION = "1.1.0"
 PYPI_PACKAGE_NAME = "esolat-mcp"
 
 # Token validation -- fail loudly in HTTP mode if unset or still using insecure default
@@ -54,6 +55,18 @@ TRANSPORT = os.environ.get("MCP_TRANSPORT", "stdio").lower()
 # ==================== CONSTANTS ====================
 
 DHUHA_OFFSET_MINUTES = 28
+ISYRAQ_OFFSET_MINUTES = 12
+DERIVED_TIMES_NOTE = {
+    "dhuha": "Syuruk + 28 min (convention, not directly published by JAKIM)",
+    "isyraq": "Syuruk + 12 min (convention, not directly published by JAKIM)",
+}
+OBLIGATORY_PRAYERS = (
+    ("fajr", "Subuh"),
+    ("dhuhr", "Zohor"),
+    ("asr", "Asar"),
+    ("maghrib", "Maghrib"),
+    ("isha", "Isyak"),
+)
 MALAYSIA_LAT_MIN, MALAYSIA_LAT_MAX = 1.0, 7.5
 MALAYSIA_LON_MIN, MALAYSIA_LON_MAX = 99.5, 119.5
 MAX_MOSQUES_RETURNED = 15
@@ -190,19 +203,165 @@ async def get_current_time() -> dict:
     return _get_current_time_utc()
 
 
+def _parse_utc(iso_str: str) -> datetime.datetime:
+    return datetime.datetime.fromisoformat(iso_str.replace("Z", "+00:00"))
+
+
+def _format_duration_human(minutes: int) -> str:
+    h, m = divmod(max(0, minutes), 60)
+    if h and m:
+        return f"{h}h {m}m"
+    if h:
+        return f"{h}h"
+    return f"{m}m"
+
+
+async def _fetch_month_cached(lat: float, lon: float, year: int, month: int) -> dict:
+    cache_key = (round(lat, 4), round(lon, 4), year, month)
+    if cache_key in _prayer_cache:
+        return _prayer_cache[cache_key]
+
+    try:
+        async with EsolatClient() as client:
+            prayer_res = await client.get_prayer_times(
+                latitude=lat,
+                longitude=lon,
+                month=month,
+                year=year,
+            )
+            processed_prayers = [p.to_dict() for p in prayer_res.prayers]
+    except EsolatError as e:
+        logger.error("Error fetching prayer times: %s", e)
+        return {"error": f"Failed to fetch prayer times: {e}"}
+    except Exception as e:
+        logger.error("Unexpected error fetching prayer times: %s", e)
+        return {"error": "Network error while fetching prayer times. Please try again later."}
+
+    result = {
+        "zone": prayer_res.zone,
+        "prayers": processed_prayers,
+    }
+    _prayer_cache[cache_key] = result
+    return result
+
+
+@mcp.tool()
+async def get_next_prayer(
+    location_name: str = None,
+    latitude: float = None,
+    longitude: float = None,
+) -> dict:
+    """
+    Returns today's prayer schedule, the current prayer window, and the next obligatory prayer
+    with exact time remaining (minutes and human-readable duration), plus the JAKIM zone code
+    and Hijri date.
+    Prefer this tool over get_monthly_prayer_times whenever the user asks "what's next?",
+    "how long until Maghrib?", "am I still in time for Zohor?", "is it Dhuha time now?",
+    or "what are today's prayer times?".
+    """
+    location = await resolve_location(location_name, latitude, longitude)
+    if isinstance(location, dict):
+        return location
+    lat, lon = location
+
+    now_utc = datetime.datetime.now(datetime.timezone.utc)
+    now_iso = now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    cur = await _fetch_month_cached(lat, lon, now_utc.year, now_utc.month)
+    if "error" in cur:
+        return cur
+    days = list(cur["prayers"])
+    if not days:
+        return {"error": "No prayer times available for this location."}
+
+    # Handle month boundaries (e.g. UTC on 1st before local Fajr, or after last day's Isha)
+    if now_utc < _parse_utc(days[0]["fajr"]):
+        prev_y, prev_m = (now_utc.year - 1, 12) if now_utc.month == 1 else (now_utc.year, now_utc.month - 1)
+        prev_res = await _fetch_month_cached(lat, lon, prev_y, prev_m)
+        if "prayers" in prev_res:
+            days = prev_res["prayers"][-2:] + days
+    if now_utc >= _parse_utc(days[-1]["isha"]):
+        next_y, next_m = (now_utc.year + 1, 1) if now_utc.month == 12 else (now_utc.year, now_utc.month + 1)
+        next_res = await _fetch_month_cached(lat, lon, next_y, next_m)
+        if "prayers" in next_res:
+            days = days + next_res["prayers"][:2]
+
+    timeline = []
+    for day in days:
+        for key, malay_name in OBLIGATORY_PRAYERS:
+            if day.get(key):
+                timeline.append((day, key, malay_name, _parse_utc(day[key])))
+
+    next_item = next((item for item in timeline if item[3] > now_utc), None)
+    prev_item = next((item for item in reversed(timeline) if item[3] <= now_utc), None)
+    if next_item is None:
+        return {"error": "Unable to determine the next prayer time."}
+
+    # Solar noon (dhuhr) is ~12:00-13:30 local time, so closest dhuhr identifies the exact local day
+    today_day = min(days, key=lambda d: abs((_parse_utc(d["dhuhr"]) - now_utc).total_seconds()))
+
+    current_prayer = None
+    if prev_item is not None:
+        p_day, p_key, p_malay, _ = prev_item
+        if p_key == "fajr" and p_day.get("syuruk") and now_utc >= _parse_utc(p_day["syuruk"]):
+            if p_day.get("dhuha") and now_utc >= _parse_utc(p_day["dhuha"]):
+                current_prayer = {
+                    "name": "dhuha",
+                    "malay_name": "Dhuha",
+                    "type": "sunnah",
+                    "started_at_utc": p_day["dhuha"],
+                    "ends_at_utc": p_day["dhuhr"],
+                }
+            else:
+                current_prayer = {
+                    "name": "post_syuruk",
+                    "malay_name": "Selepas Syuruk",
+                    "type": "non_prayer",
+                    "started_at_utc": p_day["syuruk"],
+                    "ends_at_utc": p_day.get("dhuha") or p_day["dhuhr"],
+                }
+        else:
+            ends_at = p_day["syuruk"] if (p_key == "fajr" and p_day.get("syuruk")) else next_item[0][next_item[1]]
+            current_prayer = {
+                "name": p_key,
+                "malay_name": p_malay,
+                "type": "obligatory",
+                "started_at_utc": p_day[p_key],
+                "ends_at_utc": ends_at,
+            }
+
+    remaining_mins = max(1, int((next_item[3] - now_utc).total_seconds() // 60))
+    return {
+        "current_time_utc": now_iso,
+        "zone": cur["zone"],
+        "current_prayer": current_prayer,
+        "next_prayer": {
+            "name": next_item[1],
+            "malay_name": next_item[2],
+            "time_utc": next_item[0][next_item[1]],
+            "time_remaining_minutes": remaining_mins,
+            "time_remaining_human": _format_duration_human(remaining_mins),
+        },
+        "today": today_day,
+        "derived_times": DERIVED_TIMES_NOTE,
+    }
+
+
 @mcp.tool()
 async def get_monthly_prayer_times(
     location_name: str = None,
     latitude: float = None,
     longitude: float = None,
     month: int = None,
-    year: int = None
+    year: int = None,
+    date: str = None,
 ) -> list | dict:
     """
-    Fetches comprehensive monthly prayer times based on raw GPS coordinates or location name string text.
-    Computes precise Dhuha intervals (+28 mins from Syuruk) and normalizes Hijri month texts.
-    Use this tool whenever the user asks for today's prayer times, this week's schedule,
-    or a specific month's prayer schedule.
+    Fetches monthly (or single-date) prayer times based on GPS coordinates or a location name.
+    Includes Imsak, Fajr (Subuh), Syuruk, Isyraq (+12m convention), Dhuha (+28m convention),
+    Dhuhr (Zohor), Asr (Asar), Maghrib, Isha (Isyak), JAKIM zone code, and Hijri dates.
+    Pass `date` (YYYY-MM-DD) to return only a single day and save tokens.
+    For "what's next?" or today's countdown, prefer `get_next_prayer`.
     """
     location = await resolve_location(location_name, latitude, longitude)
     if isinstance(location, dict):
@@ -213,34 +372,28 @@ async def get_monthly_prayer_times(
     target_month = month or current_date.month
     target_year = year or current_date.year
 
-    cache_key = (round(lat, 4), round(lon, 4), target_year, target_month)
-    if cache_key in _prayer_cache:
-        return _prayer_cache[cache_key]
+    if date:
+        try:
+            parsed = datetime.date.fromisoformat(date)
+            target_year, target_month = parsed.year, parsed.month
+        except ValueError:
+            return {"error": f"Invalid date '{date}'. Expected YYYY-MM-DD."}
 
-    try:
-        async with EsolatClient() as client:
-            prayer_res = await client.get_prayer_times(
-                latitude=lat,
-                longitude=lon,
-                month=target_month,
-                year=target_year,
-            )
-            processed_prayers = [p.to_dict() for p in prayer_res.prayers]
-    except EsolatError as e:
-        logger.error("Error fetching prayer times: %s", e)
-        return {"error": f"Failed to fetch prayer times: {e}"}
-    except Exception as e:
-        logger.error("Unexpected error fetching prayer times: %s", e)
-        return {"error": "Network error while fetching prayer times. Please try again later."}
+    cached = await _fetch_month_cached(lat, lon, target_year, target_month)
+    if "error" in cached:
+        return cached
+
+    prayers = cached["prayers"]
+    if date:
+        prayers = [p for p in prayers if p.get("date") == date]
 
     # Inject current_time_utc so agent can compare without a separate tool call
-    result = {
+    return {
         "current_time_utc": _get_current_time_utc()["current_time_utc"],
-        "zone": prayer_res.zone,
-        "prayers": processed_prayers
+        "zone": cached["zone"],
+        "prayers": prayers,
+        "derived_times": DERIVED_TIMES_NOTE,
     }
-    _prayer_cache[cache_key] = result
-    return result
 
 
 @mcp.tool()
@@ -305,7 +458,7 @@ async def find_nearest_mosques(
                     mosque_list.append({
                         "name": item["nama_masjid"].strip(),
                         "type": "masjid",
-                        "distance_km": round(float(item["distance"]), 2),
+                        "distance_km": haversine_distance(lat, lon, m_lat, m_lon),
                         "coordinates": {"latitude": m_lat, "longitude": m_lon},
                         "google_maps_link": f"https://maps.google.com/?q={m_lat},{m_lon}",
                         "waze_link": f"https://waze.com/ul?ll={m_lat},{m_lon}&navigate=yes&z=10"
@@ -408,6 +561,14 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import PlainTextResponse, JSONResponse as StarletteJSONResponse
 
 class SecurePathAndDashboardMiddleware(BaseHTTPMiddleware):
+    @staticmethod
+    def _has_valid_bearer(request: Request) -> bool:
+        auth = request.headers.get("authorization", "")
+        if not auth.lower().startswith("bearer "):
+            return False
+        supplied = auth[7:].strip()
+        return bool(supplied) and hmac.compare_digest(supplied, WEBHOOK_TOKEN)
+
     async def dispatch(self, request: Request, call_next):
         path = request.url.path
         method = request.method
@@ -420,7 +581,10 @@ class SecurePathAndDashboardMiddleware(BaseHTTPMiddleware):
             if method == "GET":
                 landing_text = (
                     "esolat-mcp server is up and running!\n\n"
-                    "To connect, use your configured MCP_WEBHOOK_TOKEN to construct the endpoint:\n"
+                    "Connect with Authorization: Bearer <TOKEN> (recommended):\n"
+                    f"  Health dashboard : http://<YOUR_IP_OR_DOMAIN>:{PORT}/health\n"
+                    f"  MCP endpoint     : http://<YOUR_IP_OR_DOMAIN>:{PORT}/mcp\n\n"
+                    "Or using legacy webhook token path:\n"
                     f"  Health dashboard : http://<YOUR_IP_OR_DOMAIN>:{PORT}/api/webhook/<TOKEN>/\n"
                     f"  MCP endpoint     : http://<YOUR_IP_OR_DOMAIN>:{PORT}/api/webhook/<TOKEN>/mcp\n\n"
                     "Refer to your .env or docker-compose.yml for the configured token."
@@ -429,22 +593,29 @@ class SecurePathAndDashboardMiddleware(BaseHTTPMiddleware):
             else:
                 return StarletteJSONResponse(
                     status_code=400,
-                    content={"error": "Use your secure webhook token path to access this server."}
+                    content={"error": "Use Authorization: Bearer <TOKEN> on /mcp or your webhook token path."}
                 )
 
-        if not path.startswith(expected_prefix):
-            return StarletteJSONResponse(
-                status_code=401,
-                content={"error": "Forbidden: Unauthorized Webhook Signature Path."}
-            )
+        # 1. Preferred: Authorization: Bearer <TOKEN> on /health or /mcp
+        if self._has_valid_bearer(request):
+            if path.rstrip("/") == "/health" and method == "GET":
+                payload = await _build_status_payload()
+                return StarletteJSONResponse(status_code=200, content=payload)
+            if path == "/mcp" or path.startswith("/mcp/"):
+                return await call_next(request)
 
-        if path.rstrip("/") == expected_prefix.rstrip("/") and method == "GET":
-            payload = await _build_status_payload()
-            return StarletteJSONResponse(status_code=200, content=payload)
-
-        if path.startswith(expected_prefix):
+        # 2. Backward-compatible: token in URL path (/api/webhook/<TOKEN>/...)
+        if path == expected_prefix or path.startswith(expected_prefix + "/"):
+            if path.rstrip("/") == expected_prefix.rstrip("/") and method == "GET":
+                payload = await _build_status_payload()
+                return StarletteJSONResponse(status_code=200, content=payload)
             request.scope["path"] = path[len(expected_prefix):] or "/"
             return await call_next(request)
+
+        return StarletteJSONResponse(
+            status_code=401,
+            content={"error": "Unauthorized: provide a valid Authorization: Bearer token or webhook token path."}
+        )
 
 
 # ==================== ENTRYPOINT ====================

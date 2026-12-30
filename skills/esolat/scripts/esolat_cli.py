@@ -32,7 +32,18 @@ from jejakmasjid import API_TYPE_MAP, JejakMasjidError, async_fetch_nearby
 MALAYSIA_LAT_MIN, MALAYSIA_LAT_MAX = 1.0, 7.5
 MALAYSIA_LON_MIN, MALAYSIA_LON_MAX = 99.5, 119.5
 MAX_MOSQUES_RETURNED = 15
-OSM_HEADERS = {"User-Agent": "esolat-skill-cli/1.0 (https://github.com/zubir2k/esolat-mcp)"}
+DERIVED_TIMES_NOTE = {
+    "dhuha": "Syuruk + 28 min (convention, not directly published by JAKIM)",
+    "isyraq": "Syuruk + 12 min (convention, not directly published by JAKIM)",
+}
+OBLIGATORY_PRAYERS = (
+    ("fajr", "Subuh"),
+    ("dhuhr", "Zohor"),
+    ("asr", "Asar"),
+    ("maghrib", "Maghrib"),
+    ("isha", "Isyak"),
+)
+OSM_HEADERS = {"User-Agent": "esolat-skill-cli/1.1 (https://github.com/zubir2k/esolat-mcp)"}
 
 
 def is_malaysia(lat: float, lon: float) -> bool:
@@ -91,6 +102,125 @@ async def cmd_time() -> dict[str, str]:
     return {"current_time_utc": get_current_time_utc(), "source": "server"}
 
 
+def _parse_utc(iso_str: str) -> datetime.datetime:
+    return datetime.datetime.fromisoformat(iso_str.replace("Z", "+00:00"))
+
+
+def _format_duration_human(minutes: int) -> str:
+    h, m = divmod(max(0, minutes), 60)
+    if h and m:
+        return f"{h}h {m}m"
+    if h:
+        return f"{h}h"
+    return f"{m}m"
+
+
+async def _fetch_month(lat: float, lon: float, year: int, month: int) -> dict[str, Any]:
+    try:
+        async with EsolatClient() as client:
+            prayer_res = await client.get_prayer_times(
+                latitude=lat,
+                longitude=lon,
+                month=month,
+                year=year,
+            )
+            return {
+                "zone": prayer_res.zone,
+                "prayers": [p.to_dict() for p in prayer_res.prayers],
+            }
+    except EsolatError as err:
+        return {"error": f"Failed to fetch prayer times: {err}"}
+    except Exception:
+        return {"error": "Network error while fetching prayer times. Please try again later."}
+
+
+async def cmd_next(args: argparse.Namespace) -> dict[str, Any]:
+    location = await resolve_location(args.location, args.lat, args.lon)
+    if isinstance(location, dict):
+        return location
+    lat, lon = location
+
+    now_utc = datetime.datetime.now(datetime.timezone.utc)
+    now_iso = now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    cur = await _fetch_month(lat, lon, now_utc.year, now_utc.month)
+    if "error" in cur:
+        return cur
+    days = list(cur["prayers"])
+    if not days:
+        return {"error": "No prayer times available for this location."}
+
+    if now_utc < _parse_utc(days[0]["fajr"]):
+        prev_y, prev_m = (now_utc.year - 1, 12) if now_utc.month == 1 else (now_utc.year, now_utc.month - 1)
+        prev_res = await _fetch_month(lat, lon, prev_y, prev_m)
+        if "prayers" in prev_res:
+            days = prev_res["prayers"][-2:] + days
+    if now_utc >= _parse_utc(days[-1]["isha"]):
+        next_y, next_m = (now_utc.year + 1, 1) if now_utc.month == 12 else (now_utc.year, now_utc.month + 1)
+        next_res = await _fetch_month(lat, lon, next_y, next_m)
+        if "prayers" in next_res:
+            days = days + next_res["prayers"][:2]
+
+    timeline = []
+    for day in days:
+        for key, malay_name in OBLIGATORY_PRAYERS:
+            if day.get(key):
+                timeline.append((day, key, malay_name, _parse_utc(day[key])))
+
+    next_item = next((item for item in timeline if item[3] > now_utc), None)
+    prev_item = next((item for item in reversed(timeline) if item[3] <= now_utc), None)
+    if next_item is None:
+        return {"error": "Unable to determine the next prayer time."}
+
+    today_day = min(days, key=lambda d: abs((_parse_utc(d["dhuhr"]) - now_utc).total_seconds()))
+
+    current_prayer = None
+    if prev_item is not None:
+        p_day, p_key, p_malay, _ = prev_item
+        if p_key == "fajr" and p_day.get("syuruk") and now_utc >= _parse_utc(p_day["syuruk"]):
+            if p_day.get("dhuha") and now_utc >= _parse_utc(p_day["dhuha"]):
+                current_prayer = {
+                    "name": "dhuha",
+                    "malay_name": "Dhuha",
+                    "type": "sunnah",
+                    "started_at_utc": p_day["dhuha"],
+                    "ends_at_utc": p_day["dhuhr"],
+                }
+            else:
+                current_prayer = {
+                    "name": "post_syuruk",
+                    "malay_name": "Selepas Syuruk",
+                    "type": "non_prayer",
+                    "started_at_utc": p_day["syuruk"],
+                    "ends_at_utc": p_day.get("dhuha") or p_day["dhuhr"],
+                }
+        else:
+            ends_at = p_day["syuruk"] if (p_key == "fajr" and p_day.get("syuruk")) else next_item[0][next_item[1]]
+            current_prayer = {
+                "name": p_key,
+                "malay_name": p_malay,
+                "type": "obligatory",
+                "started_at_utc": p_day[p_key],
+                "ends_at_utc": ends_at,
+            }
+
+    remaining_mins = max(1, int((next_item[3] - now_utc).total_seconds() // 60))
+    return {
+        "current_time_utc": now_iso,
+        "zone": cur["zone"],
+        "current_prayer": current_prayer,
+        "next_prayer": {
+            "name": next_item[1],
+            "malay_name": next_item[2],
+            "time_utc": next_item[0][next_item[1]],
+            "time_remaining_minutes": remaining_mins,
+            "time_remaining_human": _format_duration_human(remaining_mins),
+        },
+        "today": today_day,
+        "derived_times": DERIVED_TIMES_NOTE,
+    }
+
+
 async def cmd_prayers(args: argparse.Namespace) -> dict[str, Any]:
     location = await resolve_location(args.location, args.lat, args.lon)
     if isinstance(location, dict):
@@ -107,27 +237,19 @@ async def cmd_prayers(args: argparse.Namespace) -> dict[str, Any]:
         except ValueError:
             return {"error": f"Invalid --date '{args.date}'. Expected YYYY-MM-DD."}
 
-    try:
-        async with EsolatClient() as client:
-            prayer_res = await client.get_prayer_times(
-                latitude=lat,
-                longitude=lon,
-                month=target_month,
-                year=target_year,
-            )
-            prayers = [p.to_dict() for p in prayer_res.prayers]
-    except EsolatError as err:
-        return {"error": f"Failed to fetch prayer times: {err}"}
-    except Exception:
-        return {"error": "Network error while fetching prayer times. Please try again later."}
+    fetched = await _fetch_month(lat, lon, target_year, target_month)
+    if "error" in fetched:
+        return fetched
+    prayers = fetched["prayers"]
 
     if args.date:
         prayers = [p for p in prayers if p.get("date") == args.date]
 
     return {
         "current_time_utc": get_current_time_utc(),
-        "zone": prayer_res.zone,
+        "zone": fetched["zone"],
         "prayers": prayers,
+        "derived_times": DERIVED_TIMES_NOTE,
     }
 
 
@@ -186,7 +308,7 @@ async def cmd_mosques(args: argparse.Namespace) -> list[dict[str, Any]] | dict[s
                             {
                                 "name": item["nama_masjid"].strip(),
                                 "type": "masjid",
-                                "distance_km": round(float(item["distance"]), 2),
+                                "distance_km": round(haversine_distance(lat, lon, m_lat, m_lon), 2),
                                 "coordinates": {"latitude": m_lat, "longitude": m_lon},
                                 "google_maps_link": f"https://maps.google.com/?q={m_lat},{m_lon}",
                                 "waze_link": f"https://waze.com/ul?ll={m_lat},{m_lon}&navigate=yes&z=10",
@@ -228,6 +350,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("time", help="Return current UTC server timestamp.")
 
+    p_next = sub.add_parser("next", help="Get today's schedule, current waktu, and next prayer countdown.")
+    p_next.add_argument("--location", help="Place name, e.g. 'Kajang, Selangor'")
+    p_next.add_argument("--lat", type=float, help="GPS latitude")
+    p_next.add_argument("--lon", type=float, help="GPS longitude")
+
     p_prayers = sub.add_parser("prayers", help="Get monthly (or single-date) prayer times.")
     p_prayers.add_argument("--location", help="Place name, e.g. 'Kajang, Selangor'")
     p_prayers.add_argument("--lat", type=float, help="GPS latitude")
@@ -255,6 +382,7 @@ def main() -> int:
     args = build_parser().parse_args()
     handlers = {
         "time": lambda: cmd_time(),
+        "next": lambda: cmd_next(args),
         "prayers": lambda: cmd_prayers(args),
         "mosques": lambda: cmd_mosques(args),
         "events": lambda: cmd_events(args),

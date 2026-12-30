@@ -8,17 +8,18 @@
 
 MCP server for accurate Malaysian prayer times (official JAKIM/e-Solat), nearest masjid and surau, and Islamic calendar events.
 
-Gives AI assistants like **Claude Desktop** and **Claude Code** reliable, hallucination-free access to prayer times, mosque finder, and Hijri calendar tools with smart Malaysia-first routing.
+Gives AI assistants like **Claude Desktop**, **Claude Code**, **Cursor**, **Copilot**, and **Antigravity** direct access to prayer times, mosque finder, and Hijri calendar tools grounded in official JAKIM data with smart Malaysia-first routing.
 
 ## Features
 
-- **Official JAKIM & Global data** powered by `python-esolat` (WaktuSolat & Aladhan APIs)
-- **Dhuha time** automatically calculated (+28 minutes after Syuruk)
+- **Official JAKIM & Global data** powered by `python-esolat` (WaktuSolat & Aladhan APIs), returning the JAKIM zone code (`SGR01`, `WLY01`, etc.) and `imsak`
+- **Next-prayer & countdown tool** (`get_next_prayer`) for instant current waktu and remaining minutes without pulling a full month
+- **Derived sunnah times** clearly labeled as conventions (`dhuha` = Syuruk + 28 min, `isyraq` = Syuruk + 12 min)
 - **Malay Hijri month names** (Muharram, Safar, etc.)
 - **Global fallback** using Aladhan API
-- **Nearest mosques/suraus** powered by `python-jejakmasjid` with Google Maps + Waze deep links
-- **Yearly Islamic events** (Eid, etc.)
-- Dual mode: **Local (stdio)** + **Remote (Docker + secure HTTP)**
+- **Nearest mosques/suraus** powered by `python-jejakmasjid` with Haversine km distances, Google Maps & Waze deep links
+- **Yearly Islamic events** (Eid, Ramadan, Maulidur Rasul, etc.)
+- Dual mode: **Local (stdio)** + **Remote (Docker + HTTP with `Authorization: Bearer` or webhook path auth)**
 - Health dashboard for upstream APIs
 
 [![esolat-mcp MCP server – quality and maintenance score on Glama](https://glama.ai/mcp/servers/zubir2k/esolat-mcp/badges/card.svg)](https://glama.ai/mcp/servers/zubir2k/esolat-mcp)
@@ -31,22 +32,30 @@ Gives AI assistants like **Claude Desktop** and **Claude Code** reliable, halluc
 
 ## Tools
 
-The server registers three powerful tools that Claude can discover and call automatically:
+The server registers **five** tools that AI assistants can discover and call automatically:
 
-1. **`get_monthly_prayer_times`**
-   - Get full monthly prayer schedule (Fajr, Syuruk, Dhuha, Dhuhr, Asr, Maghrib, Isha)
+1. **`get_next_prayer`**
+   - Returns today's prayer schedule, current prayer window, next obligatory prayer, and exact time remaining (minutes + human-readable)
+   - Includes JAKIM zone code, `imsak`, Hijri date, and `derived_times` convention notes
+   - Preferred for *"what's next?"*, countdowns, and today's schedule (~95% fewer tokens than a full month)
+
+2. **`get_monthly_prayer_times`**
+   - Get full monthly — or single-date (`date="YYYY-MM-DD"`) — prayer schedule (`imsak`, `fajr`, `syuruk`, `isyraq`, `dhuha`, `dhuhr`, `asr`, `maghrib`, `isha`)
    - Accepts place name or latitude/longitude
-   - Returns both Gregorian and Hijri dates
+   - Returns JAKIM zone code, Gregorian + Hijri dates, and `derived_times` convention notes
 
-2. **`find_nearest_mosques`**
+3. **`find_nearest_mosques`**
    - Find up to 15 nearest masjid/surau
    - Default radius: 5 km (configurable)
    - Powered by JejakMasjid (with official JAKIM e-Solat SISMIM fallback for Malaysia)
-   - Includes place type (`masjid`/`surau`), distance, cardinal direction (`E`, `NW`), coordinates, Google Maps & Waze links, and direct profile URLs
+   - Includes place type (`masjid`/`surau`), distance (`distance_km`), cardinal direction (`E`, `NW`), coordinates, Google Maps & Waze links, and direct profile URLs
 
-3. **`get_yearly_islamic_events`**
+4. **`get_yearly_islamic_events`**
    - Major Islamic dates and holidays for a given year
-   - Malaysia-aware routing
+   - Malaysia-aware routing (official JAKIM takwim)
+
+5. **`get_current_time`**
+   - Returns the current server UTC timestamp (anchor clock for date comparisons and event countdowns)
 
 ## Quick Start
 
@@ -93,21 +102,24 @@ docker compose up -d
 ```
 **5. Endpoints**
 
-**- Streamable MCP HTTP Endpoint (main one for AI clients):**
+**- Recommended: `Authorization: Bearer <MCP_WEBHOOK_TOKEN>` Header Auth** *(keeps tokens out of URLs & access logs)*
 ```
-http://your-server-ip:8626/api/webhook/<MCP_WEBHOOK_TOKEN>/mcp
+MCP endpoint     : http://your-server-ip:8626/mcp
+Health dashboard : http://your-server-ip:8626/health
+Header           : Authorization: Bearer <MCP_WEBHOOK_TOKEN>
 ```
-**- Health Dashboard (useful for monitoring):**
+
+**- Legacy / Webhook Path Auth** *(kept for backward compatibility with n8n & older clients)*
 ```
-http://your-server-ip:8626/api/webhook/<MCP_WEBHOOK_TOKEN>
+MCP endpoint     : http://your-server-ip:8626/api/webhook/<MCP_WEBHOOK_TOKEN>/mcp
+Health dashboard : http://your-server-ip:8626/api/webhook/<MCP_WEBHOOK_TOKEN>
 ```
-(GET request without /mcp — shows status of JejakMasjid, JAKIM, WaktuSolat, and Nominatim APIs)
+(GET health endpoint shows live status of JejakMasjid, JAKIM, WaktuSolat, and Nominatim APIs)
 
 > [!WARNING]
-> Always keep your `MCP_WEBHOOK_TOKEN` secret.
-> The token is part of the URL path for simple authentication. You can change the local port via the `PORT` environment variable.
-> 
-> **For production:** Consider using a reverse proxy (Nginx/Cloudflare) with HTTPS to prevent the token from being intercepted or leaked in access logs.
+> Always keep your `MCP_WEBHOOK_TOKEN` secret. Prefer **`Authorization: Bearer`** header auth over URL-path tokens so secrets do not appear in reverse-proxy access logs or URL bars.
+>
+> **For production:** Put the server behind a reverse proxy (Nginx/Cloudflare) with HTTPS.
 
 > [!TIP]
 > **Prefer a simpler setup?**
