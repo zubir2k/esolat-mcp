@@ -8,7 +8,7 @@
 
 MCP server for accurate Malaysian prayer times (official JAKIM/e-Solat), nearest masjid and surau, and Islamic calendar events.
 
-Gives AI assistants like **Claude Desktop** and **Claude Code** reliable, hallucination-free access to Islamic worship tools with smart Malaysia-first routing.
+Gives AI assistants like **Claude Desktop** and **Claude Code** reliable, hallucination-free access to prayer times, mosque finder, and Hijri calendar tools with smart Malaysia-first routing.
 
 ## Features
 
