@@ -21,7 +21,6 @@ import asyncio
 import datetime
 import json
 import math
-import sys
 from typing import Any
 
 import aiohttp
@@ -288,8 +287,8 @@ async def cmd_mosques(args: argparse.Namespace) -> list[dict[str, Any]] | dict[s
                 if p.get("kursus_haji") is not None:
                     entry["kursus_haji"] = p["kursus_haji"]
                 mosque_list.append(entry)
-    except (JejakMasjidError, Exception):
-        pass
+    except (JejakMasjidError, aiohttp.ClientError, TimeoutError, ValueError) as err:
+        logging.getLogger(__name__).debug("JejakMasjid fallback triggered: %s", err)
 
     if not mosque_list and is_malaysia(lat, lon):
         try:
@@ -393,4 +392,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    raise SystemExit(main())
