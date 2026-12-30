@@ -36,11 +36,11 @@ The server registers **five** tools that AI assistants can discover and call aut
 
 1. **`get_next_prayer`**
    - Returns today's prayer schedule, current prayer window, next obligatory prayer, and exact time remaining (minutes + human-readable)
-   - Includes JAKIM zone code, `imsak`, Hijri date, and `derived_times` convention notes
+   - Includes JAKIM zone code, `imsak`, today's Hijri date, `hijri_now` (rolls over at Maghrib), and `derived_times` convention notes
    - Preferred for *"what's next?"*, countdowns, and today's schedule (~95% fewer tokens than a full month)
 
 2. **`get_monthly_prayer_times`**
-   - Get full monthly — or single-date (`date="YYYY-MM-DD"`) — prayer schedule (`imsak`, `fajr`, `syuruk`, `isyraq`, `dhuha`, `dhuhr`, `asr`, `maghrib`, `isha`)
+   - Get full monthly, single-date (`date="YYYY-MM-DD"`), or custom date-range (`start_date` + `end_date`, up to 62 days across month boundaries) prayer schedules (`imsak`, `fajr`, `syuruk`, `isyraq`, `dhuha`, `dhuhr`, `asr`, `maghrib`, `isha`)
    - Accepts place name or latitude/longitude
    - Returns JAKIM zone code, Gregorian + Hijri dates, and `derived_times` convention notes
 

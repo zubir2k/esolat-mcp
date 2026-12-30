@@ -12,6 +12,12 @@ from mcp.server.fastmcp import FastMCP
 from jejakmasjid import async_fetch_nearby, JejakMasjidError, API_TYPE_MAP
 from esolat import EsolatClient, get_current_time_utc, EsolatError
 
+try:
+    from mcp.types import ToolAnnotations
+    HAS_TOOL_ANNOTATIONS = True
+except ImportError:
+    HAS_TOOL_ANNOTATIONS = False
+
 # Conditional import: TransportSecuritySettings requires mcp >= 1.23.0
 try:
     from mcp.server.transport_security import TransportSecuritySettings
@@ -70,7 +76,29 @@ OBLIGATORY_PRAYERS = (
 MALAYSIA_LAT_MIN, MALAYSIA_LAT_MAX = 1.0, 7.5
 MALAYSIA_LON_MIN, MALAYSIA_LON_MAX = 99.5, 119.5
 MAX_MOSQUES_RETURNED = 15
+MAX_RANGE_DAYS = 62
 HEALTH_CHECK_TIMEOUT = 5.0
+
+SERVER_INSTRUCTIONS = (
+    "Official Malaysian prayer times (JAKIM / e-Solat) and worldwide prayer times (Aladhan), "
+    "nearest masjids and suraus (JejakMasjid), and Islamic calendar events. "
+    "Reply in the user's language (Bahasa Melayu or English). "
+    "Malaysian prayer names: Subuh (Fajr), Zohor (Dhuhr), Asar (Asr), Maghrib, Isyak (Isha). "
+    "Imsak, Syuruk (sunrise), Isyraq, and Dhuha are daily markers/sunnah periods, not obligatory prayers. "
+    "Waktu berbuka puasa is Maghrib; fasting begins at Subuh, while Imsak is a precautionary mark before Subuh. "
+    "The Islamic (Hijri) day begins at Maghrib — use `hijri_now` from `get_next_prayer` for the current Islamic date at this instant. "
+    "Never estimate or hallucinate prayer times; if a tool reports times are unavailable, say so clearly."
+)
+
+def _annotations(*, idempotent: bool = True, open_world: bool = True):
+    if not HAS_TOOL_ANNOTATIONS:
+        return None
+    return ToolAnnotations(
+        readOnlyHint=True,
+        destructiveHint=False,
+        idempotentHint=idempotent,
+        openWorldHint=open_world,
+    )
 
 HIJRI_MONTHS = {
     "01": "Muharram", "02": "Safar", "03": "Rabi'ul Awwal", "04": "Rabi'ul Akhir",
@@ -95,6 +123,7 @@ _pypi_cache: TTLCache = TTLCache(maxsize=1, ttl=3600)
 if TRANSPORT == "http" and HAS_TRANSPORT_SECURITY:
     mcp = FastMCP(
         "esolat-mcp",
+        instructions=SERVER_INSTRUCTIONS,
         stateless_http=True,
         transport_security=TransportSecuritySettings(
             # DNS rebinding protection is intentionally disabled.
@@ -107,9 +136,9 @@ if TRANSPORT == "http" and HAS_TRANSPORT_SECURITY:
         )
     )
 elif TRANSPORT == "http":
-    mcp = FastMCP("esolat-mcp", stateless_http=True)
+    mcp = FastMCP("esolat-mcp", instructions=SERVER_INSTRUCTIONS, stateless_http=True)
 else:
-    mcp = FastMCP("esolat-mcp")
+    mcp = FastMCP("esolat-mcp", instructions=SERVER_INSTRUCTIONS)
 
 # ==================== HELPERS ====================
 
@@ -190,7 +219,10 @@ def _get_current_time_utc() -> dict:
 
 # ==================== MCP CORE TOOLS ====================
 
-@mcp.tool()
+@mcp.tool(
+    title="Current Server Time (UTC)",
+    annotations=_annotations(idempotent=False, open_world=False),
+)
 async def get_current_time() -> dict:
     """
     Returns the current server UTC time.
@@ -245,16 +277,19 @@ async def _fetch_month_cached(lat: float, lon: float, year: int, month: int) -> 
     return result
 
 
-@mcp.tool()
+@mcp.tool(
+    title="Next Prayer & Today's Schedule (Waktu Solat Seterusnya)",
+    annotations=_annotations(idempotent=False, open_world=True),
+)
 async def get_next_prayer(
     location_name: str = None,
     latitude: float = None,
     longitude: float = None,
 ) -> dict:
     """
-    Returns today's prayer schedule, the current prayer window, and the next obligatory prayer
-    with exact time remaining (minutes and human-readable duration), plus the JAKIM zone code
-    and Hijri date.
+    Returns today's prayer schedule, the current prayer window, the next obligatory prayer
+    with exact time remaining (minutes and human-readable duration), the JAKIM zone code,
+    and both today's official Hijri date and `hijri_now` (which rolls over at Maghrib).
     Prefer this tool over get_monthly_prayer_times whenever the user asks "what's next?",
     "how long until Maghrib?", "am I still in time for Zohor?", "is it Dhuha time now?",
     or "what are today's prayer times?".
@@ -274,13 +309,13 @@ async def get_next_prayer(
     if not days:
         return {"error": "No prayer times available for this location."}
 
-    # Handle month boundaries (e.g. UTC on 1st before local Fajr, or after last day's Isha)
+    # Handle month boundaries (before 1st Fajr, or after last day's Maghrib for hijri_now / next Fajr)
     if now_utc < _parse_utc(days[0]["fajr"]):
         prev_y, prev_m = (now_utc.year - 1, 12) if now_utc.month == 1 else (now_utc.year, now_utc.month - 1)
         prev_res = await _fetch_month_cached(lat, lon, prev_y, prev_m)
         if "prayers" in prev_res:
             days = prev_res["prayers"][-2:] + days
-    if now_utc >= _parse_utc(days[-1]["isha"]):
+    if now_utc >= _parse_utc(days[-1]["maghrib"]):
         next_y, next_m = (now_utc.year + 1, 1) if now_utc.month == 12 else (now_utc.year, now_utc.month + 1)
         next_res = await _fetch_month_cached(lat, lon, next_y, next_m)
         if "prayers" in next_res:
@@ -298,7 +333,17 @@ async def get_next_prayer(
         return {"error": "Unable to determine the next prayer time."}
 
     # Solar noon (dhuhr) is ~12:00-13:30 local time, so closest dhuhr identifies the exact local day
-    today_day = min(days, key=lambda d: abs((_parse_utc(d["dhuhr"]) - now_utc).total_seconds()))
+    today_idx = min(range(len(days)), key=lambda i: abs((_parse_utc(days[i]["dhuhr"]) - now_utc).total_seconds()))
+    today_day = days[today_idx]
+
+    # Islamic day rolls over at Maghrib: use tomorrow's authoritative Hijri date after sunset
+    after_maghrib = bool(today_day.get("maghrib") and now_utc >= _parse_utc(today_day["maghrib"]))
+    hijri_source = days[today_idx + 1] if (after_maghrib and today_idx + 1 < len(days)) else today_day
+    hijri_now = {
+        "hijri_raw": hijri_source.get("hijri_raw"),
+        "hijri_full": hijri_source.get("hijri_full"),
+        "rolled_over_at_maghrib": after_maghrib and hijri_source is not today_day,
+    }
 
     current_prayer = None
     if prev_item is not None:
@@ -334,6 +379,7 @@ async def get_next_prayer(
     return {
         "current_time_utc": now_iso,
         "zone": cur["zone"],
+        "hijri_now": hijri_now,
         "current_prayer": current_prayer,
         "next_prayer": {
             "name": next_item[1],
@@ -347,7 +393,10 @@ async def get_next_prayer(
     }
 
 
-@mcp.tool()
+@mcp.tool(
+    title="Prayer Times Schedule (Jadual Waktu Solat)",
+    annotations=_annotations(idempotent=True, open_world=True),
+)
 async def get_monthly_prayer_times(
     location_name: str = None,
     latitude: float = None,
@@ -355,18 +404,64 @@ async def get_monthly_prayer_times(
     month: int = None,
     year: int = None,
     date: str = None,
+    start_date: str = None,
+    end_date: str = None,
 ) -> list | dict:
     """
-    Fetches monthly (or single-date) prayer times based on GPS coordinates or a location name.
-    Includes Imsak, Fajr (Subuh), Syuruk, Isyraq (+12m convention), Dhuha (+28m convention),
-    Dhuhr (Zohor), Asr (Asar), Maghrib, Isha (Isyak), JAKIM zone code, and Hijri dates.
-    Pass `date` (YYYY-MM-DD) to return only a single day and save tokens.
-    For "what's next?" or today's countdown, prefer `get_next_prayer`.
+    Fetches monthly, single-date, or custom date-range prayer times (up to 62 days) based on
+    GPS coordinates or a location name. Includes Imsak, Fajr (Subuh), Syuruk, Isyraq (+12m convention),
+    Dhuha (+28m convention), Dhuhr (Zohor), Asr (Asar), Maghrib, Isha (Isyak), JAKIM zone code,
+    and Hijri dates.
+    - Pass `date` (YYYY-MM-DD) for a single day.
+    - Pass `start_date` and `end_date` (YYYY-MM-DD, inclusive, max 62 days) for spans crossing
+      month boundaries (e.g. a week or full month of Ramadan).
+    - For "what's next?" or today's countdown, prefer `get_next_prayer`.
     """
     location = await resolve_location(location_name, latitude, longitude)
     if isinstance(location, dict):
         return location
     lat, lon = location
+
+    if start_date or end_date:
+        if not (start_date and end_date):
+            return {"error": "Provide both start_date and end_date (YYYY-MM-DD) for a date range."}
+        try:
+            d_start = datetime.date.fromisoformat(start_date)
+            d_end = datetime.date.fromisoformat(end_date)
+        except ValueError:
+            return {"error": "Invalid start_date or end_date. Expected YYYY-MM-DD."}
+        if d_end < d_start:
+            return {"error": "end_date must be on or after start_date."}
+        if (d_end - d_start).days + 1 > MAX_RANGE_DAYS:
+            return {"error": f"Date range cannot exceed {MAX_RANGE_DAYS} days."}
+
+        months_to_fetch = []
+        y, m = d_start.year, d_start.month
+        while (y, m) <= (d_end.year, d_end.month):
+            months_to_fetch.append((y, m))
+            y, m = (y + 1, 1) if m == 12 else (y, m + 1)
+
+        prayers = []
+        zone = None
+        for y, m in months_to_fetch:
+            cached = await _fetch_month_cached(lat, lon, y, m)
+            if "error" in cached:
+                return cached
+            zone = zone or cached["zone"]
+            for p in cached["prayers"]:
+                p_date = p.get("date")
+                if p_date and start_date <= p_date <= end_date:
+                    prayers.append(p)
+
+        return {
+            "current_time_utc": _get_current_time_utc()["current_time_utc"],
+            "zone": zone,
+            "start_date": start_date,
+            "end_date": end_date,
+            "count": len(prayers),
+            "prayers": prayers,
+            "derived_times": DERIVED_TIMES_NOTE,
+        }
 
     current_date = datetime.date.today()
     target_month = month or current_date.month
@@ -396,7 +491,10 @@ async def get_monthly_prayer_times(
     }
 
 
-@mcp.tool()
+@mcp.tool(
+    title="Find Nearest Mosques & Suraus (Cari Masjid & Surau)",
+    annotations=_annotations(idempotent=True, open_world=True),
+)
 async def find_nearest_mosques(
     location_name: str = None,
     latitude: float = None,
@@ -469,7 +567,10 @@ async def find_nearest_mosques(
     mosque_list.sort(key=lambda x: x["distance_km"])
     return mosque_list[:MAX_MOSQUES_RETURNED]
 
-@mcp.tool()
+@mcp.tool(
+    title="Yearly Islamic Calendar Events (Hari Kebesaran Islam)",
+    annotations=_annotations(idempotent=True, open_world=True),
+)
 async def get_yearly_islamic_events(
     location_name: str = None,
     latitude: float = None,
