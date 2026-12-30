@@ -35,7 +35,7 @@ except ImportError:
 
 logger = logging.getLogger("esolat-mcp")
 
-CURRENT_VERSION = "1.2.0"
+CURRENT_VERSION = "1.2.1"
 PYPI_PACKAGE_NAME = "esolat-mcp"
 
 PORT = int(os.environ.get("PORT", "8626"))
